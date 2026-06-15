@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+MAX_INSTR_NAME_LEN = 16
+
+
+class ParseError(Exception):
+    pass
+
+
+class Reader:
+    def __init__(self, data: bytes, source: Path) -> None:
+        self._data = data
+        self._pos = 0
+        self._source = source
+
+    def read(self, size: int) -> bytes:
+        end = self._pos + size
+        if end > len(self._data):
+            raise ParseError(
+                f"{self._source}: unexpected end of file at offset {self._pos}"
+            )
+        chunk = self._data[self._pos:end]
+        self._pos = end
+        return chunk
+
+    def read_u8(self) -> int:
+        return self.read(1)[0]
+
+
+@dataclass
+class Instrument:
+    ad: int
+    sr: int
+    ptr: tuple[int, int, int, int]
+    vibdelay: int
+    gatetimer: int
+    firstwave: int
+    name: bytes
+
+
+@dataclass
+class SongData:
+    source: Path
+    ident: bytes
+    instruments: list[Instrument]
+    ltable: list[bytes]
+    rtable: list[bytes]
+
+
+def get_table_part_len(table_index: int, start: int, ltable: bytes) -> int:
+    if start < 0:
+        return 0
+    if table_index == 3:
+        return 1
+    pos = start
+    while pos < len(ltable):
+        if ltable[pos] == 0xFF:
+            pos += 1
+            break
+        pos += 1
+    return pos - start
+
+
+def parse_song(path: Path) -> SongData:
+    data = path.read_bytes()
+    reader = Reader(data, path)
+
+    ident = reader.read(4)
+    if ident == b"GTS2":
+        table_count = 3
+    elif ident in (b"GTS3", b"GTS4", b"GTS5"):
+        table_count = 4
+    else:
+        raise ParseError(
+            f"{path}: unsupported file type {ident!r}; expected GTS2/GTS3/GTS4/GTS5"
+        )
+
+    reader.read(32 * 3)  # songname, authorname, copyrightname
+
+    song_count = reader.read_u8()
+    for _song in range(song_count):
+        for _channel in range(3):
+            order_len = reader.read_u8()
+            reader.read(order_len + 1)
+
+    instrument_count = reader.read_u8()
+    instruments: list[Instrument] = []
+    for _ in range(instrument_count):
+        ad = reader.read_u8()
+        sr = reader.read_u8()
+        wt_ptr = reader.read_u8()
+        pt_ptr = reader.read_u8()
+        ft_ptr = reader.read_u8()
+        st_ptr = reader.read_u8()
+        vibdelay = reader.read_u8()
+        gatetimer = reader.read_u8()
+        firstwave = reader.read_u8()
+        name = reader.read(MAX_INSTR_NAME_LEN)
+        instruments.append(
+            Instrument(
+                ad=ad,
+                sr=sr,
+                ptr=(wt_ptr, pt_ptr, ft_ptr, st_ptr),
+                vibdelay=vibdelay,
+                gatetimer=gatetimer,
+                firstwave=firstwave,
+                name=name,
+            )
+        )
+
+    ltable = [b""] * 4
+    rtable = [b""] * 4
+    for table_index in range(table_count):
+        length = reader.read_u8()
+        left = reader.read(length)
+        right = reader.read(length)
+        ltable[table_index] = left
+        rtable[table_index] = right
+
+    return SongData(
+        source=path,
+        ident=ident,
+        instruments=instruments,
+        ltable=ltable,
+        rtable=rtable,
+    )
+
+
+def instrument_name(raw_name: bytes) -> str:
+    name = raw_name.split(b"\x00", 1)[0].decode("latin-1", errors="ignore").strip()
+    if not name:
+        return "instrument"
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
+    return clean or "instrument"
+
+
+def unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    stem = path.stem
+    suffix = path.suffix
+    index = 2
+    while True:
+        candidate = path.with_name(f"{stem}-{index}{suffix}")
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def build_gti5(song: SongData, instr: Instrument) -> bytes:
+    out = bytearray()
+    out.extend(b"GTI5")
+    out.extend(
+        bytes(
+            [
+                instr.ad,
+                instr.sr,
+                instr.ptr[0],
+                instr.ptr[1],
+                instr.ptr[2],
+                instr.ptr[3],
+                instr.vibdelay,
+                instr.gatetimer,
+                instr.firstwave,
+            ]
+        )
+    )
+    out.extend(instr.name)
+
+    for table_index in range(4):
+        ptr = instr.ptr[table_index]
+        if ptr == 0:
+            out.append(0)
+            continue
+
+        left = song.ltable[table_index]
+        right = song.rtable[table_index]
+        if not left or not right:
+            raise ParseError(
+                f"{song.source}: instrument pointer references missing table "
+                f"{table_index} (ptr={ptr})"
+            )
+
+        start = ptr - 1
+        if start >= len(left):
+            raise ParseError(
+                f"{song.source}: instrument pointer out of range for table "
+                f"{table_index} (ptr={ptr}, length={len(left)})"
+            )
+
+        length = get_table_part_len(table_index, start, left)
+        if length <= 0:
+            out.append(0)
+            continue
+
+        end = start + length
+        if end > len(left) or end > len(right):
+            raise ParseError(
+                f"{song.source}: table segment out of range for table "
+                f"{table_index} (start={start}, length={length}, table_len={len(left)})"
+            )
+        if length > 255:
+            raise ParseError(
+                f"{song.source}: table segment too long ({length}) for table {table_index}"
+            )
+
+        out.append(length)
+        out.extend(left[start:end])
+        out.extend(right[start:end])
+
+    return bytes(out)
+
+
+def extract_song(song_path: Path, output_dir: Path) -> list[Path]:
+    song = parse_song(song_path)
+    written: list[Path] = []
+
+    for index, instr in enumerate(song.instruments, start=1):
+        name_part = instrument_name(instr.name)
+        target = output_dir / f"{song_path.stem}-{index:02d}-{name_part}.ins"
+        target = unique_path(target)
+        target.write_bytes(build_gti5(song, instr))
+        written.append(target)
+
+    return written
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="gt-extract",
+        description="Extract GoatTracker instruments from SNG files into the current directory.",
+    )
+    parser.add_argument("songs", nargs="+", type=Path, help="Input .sng files")
+    args = parser.parse_args()
+
+    output_dir = Path.cwd()
+    exit_code = 0
+
+    for song_path in args.songs:
+        try:
+            written = extract_song(song_path, output_dir)
+            print(f"{song_path}: wrote {len(written)} instrument(s)")
+        except FileNotFoundError:
+            print(f"{song_path}: file not found", file=sys.stderr)
+            exit_code = 1
+        except PermissionError as exc:
+            print(f"{song_path}: permission error: {exc}", file=sys.stderr)
+            exit_code = 1
+        except ParseError as exc:
+            print(exc, file=sys.stderr)
+            exit_code = 1
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
